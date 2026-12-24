@@ -26,17 +26,76 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
-      - name: Build installable APK
-        working-directory: limusic-android-1.2.0
-        run: ./gradlew --no-daemon :androidApp:assembleDebug
-
-      - name: Name APK
+      - name: Prepare release signing key
+        env:
+          TAG: ${{ inputs.tag }}
+          KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
         working-directory: limusic-android-1.2.0
         run: |
+          VERSION="$(sed -n 's/^version-name *= *"\(.*\)"/\1/p' gradle/libs.versions.toml)"
+          test "$TAG" = "v$VERSION" || {
+            echo "::error::tag $TAG does not match app version $VERSION"
+            exit 1
+          }
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          if [ -n "$KEYSTORE_BASE64$STORE_PASSWORD$KEY_ALIAS$KEY_PASSWORD" ]; then
+            [ -n "$KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] &&
+              [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ] || {
+                echo "::error::all four SIGNING_* secrets must be set together"
+                exit 1
+              }
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/limusic.jks"
+            cat > "$RUNNER_TEMP/signing.properties" <<EOF
+          storeFile=$RUNNER_TEMP/limusic.jks
+          storePassword=$STORE_PASSWORD
+          keyAlias=$KEY_ALIAS
+          keyPassword=$KEY_PASSWORD
+          EOF
+            echo "Using the repository's persistent signing key."
+          else
+            STORE_PASSWORD="$(openssl rand -hex 32)"
+            keytool -genkeypair -noprompt -storetype PKCS12 \
+              -keystore "$RUNNER_TEMP/limusic-temporary.p12" \
+              -storepass "$STORE_PASSWORD" -keypass "$STORE_PASSWORD" \
+              -alias limusic -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=MMUSIC temporary build"
+            cat > "$RUNNER_TEMP/signing.properties" <<EOF
+          storeFile=$RUNNER_TEMP/limusic-temporary.p12
+          storePassword=$STORE_PASSWORD
+          keyAlias=limusic
+          keyPassword=$STORE_PASSWORD
+          EOF
+            echo "::warning::No persistent SIGNING_* secrets configured; this APK will not accept future updates signed with a different key."
+          fi
+          {
+            echo "sdk.dir=$ANDROID_HOME"
+            echo "limusic.signing=$RUNNER_TEMP/signing.properties"
+          } > local.properties
+
+      - name: Build and verify ARM64 release APK
+        env:
+          TAG: ${{ inputs.tag }}
+        working-directory: limusic-android-1.2.0
+        run: |
+          ./gradlew --no-daemon \
+            -Dorg.gradle.jvmargs="-Xmx4g -XX:+UseParallelGC -Dfile.encoding=UTF-8" \
+            -Pkotlin.daemon.jvmargs=-Xmx2g \
+            :androidApp:assembleRelease
           mkdir -p out
-          apk="$(find androidApp/build/outputs/apk/debug -type f -name '*.apk' -print -quit)"
-          test -n "$apk"
-          cp "$apk" "out/limusic-1.2.0.apk"
+          apk="androidApp/build/outputs/apk/release/androidApp-arm64-v8a-release.apk"
+          test -f "$apk" || {
+            echo "::error::ARM64 release APK was not generated"
+            find androidApp/build/outputs/apk/release -type f -name '*.apk' -print
+            exit 1
+          }
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner -print | sort -V | tail -1)"
+          AAPT="$(find "$ANDROID_HOME/build-tools" -type f -name aapt -print | sort -V | tail -1)"
+          "$APKSIGNER" verify "$apk"
+          "$AAPT" dump badging "$apk" | grep -Fx "native-code: 'arm64-v8a'"
+          cp "$apk" "out/limusic-$VERSION-arm64-v8a.apk"
 
       - name: Upload to GitHub Release
         env:
@@ -45,5 +104,9 @@ jobs:
         working-directory: limusic-android-1.2.0
         run: |
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
-            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" --notes "Limusic 1.2.0 APK"
-          gh release upload "$TAG" out/limusic-1.2.0.apk --clobber --repo "$GITHUB_REPOSITORY"
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" --notes "Limusic Android build"
+          gh release upload "$TAG" "out/limusic-$VERSION-arm64-v8a.apk" --clobber --repo "$GITHUB_REPOSITORY"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets \
+            --jq '.assets[].name' | grep -qx 'limusic-1.2.0.apk'; then
+            gh release delete-asset "$TAG" limusic-1.2.0.apk --yes --repo "$GITHUB_REPOSITORY"
+          fi
