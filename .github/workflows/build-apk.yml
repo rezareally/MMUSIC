@@ -34,8 +34,8 @@ jobs:
         working-directory: limusic-android-1.2.0
         run: |
           mkdir -p out
-          apk="androidApp/build/outputs/apk/debug/androidApp-debug.apk"
-          test -f "$apk"
+          apk="$(find androidApp/build/outputs/apk/debug -type f -name '*.apk' -print -quit)"
+          test -n "$apk"
           cp "$apk" "out/limusic-1.2.0.apk"
 
       - name: Upload to GitHub Release
